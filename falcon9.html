@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SpaceX Falcon 9 - Physics Launch Simulation</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#000;overflow:hidden;font-family:'Courier New',monospace}
+canvas{display:block}
+#hud{position:absolute;top:20px;left:20px;color:#0f0;font-size:14px;line-height:1.6;pointer-events:none;background:rgba(0,0,0,0.7);padding:16px 20px;border-radius:8px;border:1px solid #333;min-width:280px}
+#hud .val{color:#fff;font-weight:bold}
+#hud .warn{color:#f80}
+#hud .crit{color:#f22}
+#stage{position:absolute;top:20px;right:20px;color:#fff;font-size:22px;font-weight:bold;background:rgba(0,0,0,0.7);padding:10px 20px;border-radius:8px;border:1px solid #555}
+#countdown{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);color:#fff;font-size:80px;font-weight:bold;text-shadow:0 0 40px #f80;pointer-events:none}
+#event{position:absolute;bottom:100px;left:50%;transform:translateX(-50%);color:#f80;font-size:18px;pointer-events:none;text-shadow:0 0 10px #f80}
+#restart{position:absolute;bottom:30px;left:50%;transform:translateX(-50%);background:#222;color:#fff;border:1px solid #555;padding:10px 30px;border-radius:6px;cursor:pointer;font-size:16px;font-family:inherit;display:none}
+#restart:hover{background:#444}
+</style>
+</head>
+<body>
+<div id="stage">T-10</div>
+<div id="hud">
+  ALT: <span class="val" id="alt">0.0</span> km<br>
+  VEL: <span class="val" id="vel">0.0</span> m/s<br>
+  ACC: <span class="val" id="acc">0.0</span> m/s&sup2;<br>
+  MACH: <span class="val" id="mach">0.00</span><br>
+  FUEL: <span class="val" id="fuel">100</span>%<br>
+  THRUST: <span class="val" id="thrust">0</span> kN<br>
+  MASS: <span class="val" id="mass">549</span> t
+</div>
+<div id="countdown"></div>
+<div id="event"></div>
+<button id="restart" onclick="location.reload()">REPLAY</button>
+
+<script type="importmap">
+{"imports":{
+  "three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ── Scene ──────────────────────────────────────────
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, innerWidth/innerHeight, 0.5, 5000);
+camera.position.set(60, 25, 80);
+scene.background = new THREE.Color('#1a1a3a');
+scene.fog = new THREE.FogExp2('#1a1a3a', 0.000003);
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+
+// ── Lighting ────────────────────────────────────────
+const ambient = new THREE.AmbientLight('#335577', 3);
+scene.add(ambient);
+const sun = new THREE.DirectionalLight('#ffffff', 15);
+sun.position.set(200, 300, 100);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048,2048);
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 2000;
+sun.shadow.camera.left = -100;
+sun.shadow.camera.right = 100;
+sun.shadow.camera.top = 200;
+sun.shadow.camera.bottom = -50;
+scene.add(sun);
+
+// ── Earth ───────────────────────────────────────────
+const earthGeo = new THREE.SphereGeometry(6371, 64, 32);
+const earthTex = new THREE.CanvasTexture((()=>{
+  const c=document.createElement('canvas');c.width=512;c.height=256;
+  const ctx=c.getContext('2d');
+  const grad=ctx.createLinearGradient(0,0,0,256);
+  grad.addColorStop(0,'#4a8');grad.addColorStop(0.3,'#284');
+  grad.addColorStop(0.31,'#c8a87c');grad.addColorStop(0.5,'#8b7355');
+  grad.addColorStop(0.7,'#c8a87c');grad.addColorStop(1,'#4a8');
+  ctx.fillStyle=grad;ctx.fillRect(0,0,512,256);
+  ctx.fillStyle='rgba(255,255,255,0.3)';
+  for(let i=0;i<400;i++){ctx.fillRect(Math.random()*512,Math.random()*256,Math.random()*8,Math.random()*4);}
+  ctx.fillStyle='#ffffff';ctx.fillRect(50,100,3,8);ctx.fillRect(200,140,4,10);
+  ctx.fillRect(350,80,2,6);ctx.fillRect(400,160,3,12);
+  return c;
+})());
+const earthMat = new THREE.MeshStandardMaterial({map:earthTex,roughness:0.9,metalness:0.1});
+const earth = new THREE.Mesh(earthGeo, earthMat);
+earth.position.y = -6371;
+scene.add(earth);
+
+// Atmosphere glow
+const atmoGeo = new THREE.SphereGeometry(6390, 64, 32);
+const atmoMat = new THREE.MeshBasicMaterial({color:'#4488ff',transparent:true,opacity:0.08,side:THREE.BackSide});
+const atmo = new THREE.Mesh(atmoGeo, atmoMat);
+atmo.position.y = -6371;
+scene.add(atmo);
+
+// ── Stars ───────────────────────────────────────────
+const starsGeo = new THREE.BufferGeometry();
+const starsVerts = new Float32Array(3000*3);
+for(let i=0;i<3000*3;i+=3){
+  const theta=Math.random()*Math.PI*2,phi=Math.acos(2*Math.random()-1),r=2000+Math.random()*3000;
+  starsVerts[i]=r*Math.sin(phi)*Math.cos(theta);
+  starsVerts[i+1]=r*Math.sin(phi)*Math.sin(theta);
+  starsVerts[i+2]=r*Math.cos(phi);
+}
+starsGeo.setAttribute('position',new THREE.BufferAttribute(starsVerts,3));
+scene.add(new THREE.Points(starsGeo,new THREE.PointsMaterial({color:'#fff',size:1.5,blending:THREE.AdditiveBlending})));
+
+// ── Materials ───────────────────────────────────────
+const matWhite=new THREE.MeshStandardMaterial({color:'#f0f0f0',roughness:0.35,metalness:0.05});
+const matDark=new THREE.MeshStandardMaterial({color:'#1a1a1a',roughness:0.5,metalness:0.3});
+const matEngine=new THREE.MeshStandardMaterial({color:'#333340',roughness:0.3,metalness:0.7});
+const matNozzle=new THREE.MeshStandardMaterial({color:'#2a2a30',roughness:0.2,metalness:0.9});
+const matGrid=new THREE.MeshStandardMaterial({color:'#2a2a35',roughness:0.3,metalness:0.8});
+const matInter=new THREE.MeshStandardMaterial({color:'#e0e0e0',roughness:0.4,metalness:0.1});
+
+// ── Rocket Parts ────────────────────────────────────
+const R=1.85;
+function cyl(r,h,seg=48){return new THREE.CylinderGeometry(r,r,h,seg,1,false)}
+function ogive(r,h,seg=48){
+  const pts=[],rho=(r*r+h*h)/(2*r);
+  for(let i=0;i<=20;i++){const z=(i/20)*h,x=h-z,y=Math.sqrt(Math.max(0,rho*rho-x*x))-(rho-r);pts.push(new THREE.Vector2(y,z))}
+  return new THREE.LatheGeometry(pts,seg);
+}
+
+const rocket=new THREE.Group();
+let buildY=0;
+
+// Octaweb
+rocket.add(new THREE.Mesh(new THREE.CylinderGeometry(R*0.85,R*0.9,0.3,48),matDark)).position.y=buildY+0.15;
+
+// 9 Engines
+for(let i=0;i<9;i++){
+  let ox=0,oy=0;
+  if(i>0){const a=(i-1)*Math.PI*2/8;ox=1.4*Math.cos(a);oy=1.4*Math.sin(a)}
+  const g=new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.45,0.59,0.84,24,1,true),matEngine)).position.y=0.42;
+  g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.59,0.81,1.96,24,1,true),matNozzle)).position.y=1.82;
+  const rim=new THREE.Mesh(new THREE.TorusGeometry(0.81,0.03,8,24),matNozzle);
+  rim.rotation.x=Math.PI/2;rim.position.y=2.8;
+  g.add(rim);
+  g.position.set(ox,buildY-1.4,oy);
+  rocket.add(g);
+}
+buildY+=2.8;
+
+// S1
+const s1=new THREE.Mesh(cyl(R,42.6,64),matWhite);
+s1.position.y=buildY+21.3;s1.castShadow=true;rocket.add(s1);
+
+// Legs
+for(let i=0;i<4;i++){
+  const a=i*Math.PI/2,ox=R*Math.cos(a),oy=R*Math.sin(a),dx=Math.cos(a),dy=Math.sin(a);
+  const leg=new THREE.Mesh(new THREE.BoxGeometry(0.12,8,0.15),matDark);
+  leg.position.set(ox+dx*0.08,buildY+7,oy+dy*0.08);leg.rotation.z=-a;leg.castShadow=true;rocket.add(leg);
+  const foot=new THREE.Mesh(new THREE.BoxGeometry(0.8,0.1,0.15),matDark);
+  foot.position.set(ox+dx*0.2,buildY+11,oy+dy*0.2);foot.rotation.z=-a;foot.castShadow=true;rocket.add(foot);
+}
+
+// Grid fins
+const gfY=buildY+39.6;
+for(let i=0;i<4;i++){
+  const a=i*Math.PI/2+Math.PI/4,cx=R*Math.cos(a),cy=R*Math.sin(a),dx=Math.cos(a),dy=Math.sin(a);
+  const gfg=new THREE.Group();
+  gfg.add(new THREE.Mesh(new THREE.BoxGeometry(0.05,1.2,1.8),matGrid)).position.set(dx*0.06,0.6,0);
+  for(let s=0;s<4;s++)gfg.add(new THREE.Mesh(new THREE.BoxGeometry(0.04,0.04,1.8),matGrid)).position.set(dx*0.06,(s+0.5)*0.3,0);
+  gfg.position.set(cx+dx*0.03,gfY,cy+dy*0.03);gfg.rotation.y=-a;rocket.add(gfg);
+}
+buildY+=42.6;
+
+// Interstage
+const inter=new THREE.Mesh(cyl(R,2.3,64),matInter);
+inter.position.y=buildY+1.15;inter.castShadow=true;rocket.add(inter);
+buildY+=2.3;
+
+// S2
+const s2=new THREE.Mesh(cyl(R,12.6,64),matWhite);
+s2.position.y=buildY+6.3;s2.castShadow=true;rocket.add(s2);
+buildY+=12.6;
+
+// Fairing
+const fairing=new THREE.Mesh(ogive(R,13.1,64),matWhite);
+fairing.position.y=buildY;fairing.castShadow=true;rocket.add(fairing);
+rocket.add(new THREE.Mesh(new THREE.SphereGeometry(0.06,8,8),matWhite)).position.y=buildY+13.1;
+
+// Exhaust
+const exhaustGroup=new THREE.Group();
+const exGeo=new THREE.CylinderGeometry(0.3,1.8,6,16,1,true);
+const exMat=new THREE.MeshBasicMaterial({color:'#ff6622',transparent:true,opacity:0.3,blending:THREE.AdditiveBlending,depthWrite:false});
+const exInner=new THREE.Mesh(new THREE.CylinderGeometry(0.1,0.5,10,8,1,true),new THREE.MeshBasicMaterial({color:'#ffaa44',transparent:true,opacity:0.2,blending:THREE.AdditiveBlending,depthWrite:false}));
+exInner.position.y=-5;
+exhaustGroup.add(new THREE.Mesh(exGeo,exMat));
+exhaustGroup.add(exInner);
+exhaustGroup.visible=false;
+rocket.add(exhaustGroup);
+exhaustGroup.position.y=-3;
+
+// Smoke particles
+const smokeParticles=[];
+const smokeGeo=new THREE.SphereGeometry(0.5,4,4);
+for(let i=0;i<100;i++){
+  const m=new THREE.Mesh(smokeGeo,new THREE.MeshBasicMaterial({color:'#ccc',transparent:true,opacity:0,blending:THREE.NormalBlending,depthWrite:false}));
+  m.visible=false;m.userData={life:0,maxLife:0,vx:0,vy:0,vz:0};
+  rocket.add(m);smokeParticles.push(m);
+}
+scene.add(rocket);
+
+// ── Physics ─────────────────────────────────────────
+const RE=6371000; // Earth radius m
+const G0=9.80665;
+let alt=0, vel=0, acc=0, time=0, dt=0.016;
+let totalMass=549054; // kg
+let fuelS1=411000; // kg
+let fuelS2=92670;
+let dryS1=25600, dryS2=3900;
+let thrustSL=7607000; // N at sea level
+let thrustVac=8227000; // N in vacuum
+let s2ThrustVac=934000;
+let s1Active=true, s2Active=false;
+let launched=false, countdownActive=true;
+let countdown=10;
+let stageSepDone=false, fairingSepDone=false;
+let exhaustOpacity=0;
+
+// Trail vertices
+const trailVerts=[];
+const trailGeo=new THREE.BufferGeometry();
+const trailLine=new THREE.Line(trailGeo,new THREE.LineBasicMaterial({color:'#ff8844',transparent:true,opacity:0.4,blending:THREE.AdditiveBlending}));
+scene.add(trailLine);
+
+// ── Atmosphere ───────────────────────────────────────
+function getAtmoDensity(h){return Math.exp(-h/8500)}
+const SPEED_OF_SOUND=343;
+
+function getGravity(h){return G0*Math.pow(RE/(RE+h),2)}
+function getThrust(h){return s1Active?(thrustSL+(thrustVac-thrustSL)*Math.min(1,h/30000)):(s2Active?s2ThrustVac:0)}
+function getDrag(h,v){
+  if(h>100000)return 0;
+  const rho=getAtmoDensity(h)*1.225;
+  const area=Math.PI*R*R;
+  const cd=0.4;
+  return 0.5*rho*v*v*area*cd;
+}
+
+// ── HUD Elements ────────────────────────────────────
+const hudAlt=document.getElementById('alt'),hudVel=document.getElementById('vel');
+const hudAcc=document.getElementById('acc'),hudMach=document.getElementById('mach');
+const hudFuel=document.getElementById('fuel'),hudThrust=document.getElementById('thrust');
+const hudMass=document.getElementById('mass');
+const stageEl=document.getElementById('stage'),countdownEl=document.getElementById('countdown');
+const eventEl=document.getElementById('event');
+
+function showEvent(msg,dur=3){
+  eventEl.textContent=msg;
+  setTimeout(()=>{if(eventEl.textContent===msg)eventEl.textContent=''},dur*1000);
+}
+
+// ── Camera ───────────────────────────────────────────
+let camAngle=0.3,camDist=80,camElev=15;
+
+// ── Ground pad ───────────────────────────────────────
+const padGroup=new THREE.Group();
+padGroup.add(new THREE.Mesh(new THREE.CylinderGeometry(2.5,3.5,1.5,8),new THREE.MeshStandardMaterial({color:'#334455',roughness:0.8,metalness:0.6}))).position.y=-0.75;
+const pr=new THREE.Mesh(new THREE.TorusGeometry(2.8,0.2,8,8),matDark);
+pr.rotation.x=Math.PI/2;pr.position.y=0.05;padGroup.add(pr);
+scene.add(padGroup);
+
+// ── Update Loop ──────────────────────────────────────
+let lastTime=performance.now();
+
+function update(){
+  const now=performance.now();
+  dt=Math.min((now-lastTime)/1000,0.05);
+  lastTime=now;
+
+  if(countdownActive){
+    countdown-=dt;
+    if(countdown<=0){
+      countdownActive=false;
+      launched=true;
+      exhaustGroup.visible=true;
+      showEvent('ENGINE IGNITION',2);
+      setTimeout(()=>showEvent('LIFTOFF!',3),1500);
+    }else if(countdown<=1){
+      countdownEl.textContent='🔥';
+      countdownEl.style.color='#f80';
+    }else{
+      countdownEl.textContent='T-'+Math.ceil(countdown);
+    }
+    stageEl.textContent=countdown<=0?'LIFTOFF':'PRELAUNCH';
+  }
+
+  if(launched){
+    // Physics
+    const g=getGravity(alt);
+    const thrust=getThrust(alt);
+    const drag=getDrag(alt,vel);
+    const mass=totalMass;
+    const netForce=thrust-drag-(mass*g);
+    acc=netForce/mass;
+    vel+=acc*dt;
+    alt+=vel*dt;
+
+    // Fuel consumption
+    if(s1Active&&fuelS1>0){
+      const burnRate=411000/162; // kg/s for S1
+      fuelS1-=burnRate*dt;
+      if(fuelS1<=0){fuelS1=0;s1Active=false;showEvent('MECO - Stage 1 Shutdown',3)}
+      totalMass=dryS1+dryS2+fuelS1+fuelS2+111500; // plus payload mass
+    }
+    if(s2Active&&fuelS2>0){
+      const burnRate=92670/397;
+      fuelS2-=burnRate*dt;
+      if(fuelS2<=0)fuelS2=0;
+      totalMass=dryS2+fuelS2+10500;
+    }
+
+    // Stage separation
+    if(!stageSepDone&&fuelS1<=0&&alt>60000){
+      stageSepDone=true;s2Active=true;
+      showEvent('STAGE SEPARATION',4);
+      stageEl.textContent='STAGE 2';
+      // Hide S1 visually (simplified: just show S2 flying)
+    }
+
+    // Fairing separation
+    if(!fairingSepDone&&alt>120000){
+      fairingSepDone=true;
+      showEvent('FAIRING SEPARATION',3);
+      fairing.visible=false;
+    }
+
+    // Rocket position
+    rocket.position.y=alt;
+    exhaustGroup.position.y=-3-(vel*0.001);
+
+    // Exhaust
+    const targetOpacity=vel<1?0:Math.min(1,0.3+(vel/500)*0.3);
+    exMat.opacity+=(targetOpacity-exMat.opacity)*0.1;
+    exInner.material.opacity=exMat.opacity*0.7;
+
+    // Smoke
+    if(alt<30000&&vel>1){
+      for(let i=0;i<2;i++){
+        const p=smokeParticles.find(p=>!p.visible);
+        if(p){
+          p.visible=true;p.position.set((Math.random()-0.5)*2,-3-(vel*0.001)+Math.random()*3,(Math.random()-0.5)*2);
+          p.scale.setScalar(0.5+Math.random()*2);
+          p.userData={life:1+Math.random()*2,maxLife:2+Math.random()*3,vx:(Math.random()-0.5)*5,vy:-(Math.random()*5+2),vz:(Math.random()-0.5)*5};
+          p.material.opacity=0.3+Math.random()*0.3;
+        }
+      }
+    }
+
+    // Update smoke
+    smokeParticles.forEach(p=>{
+      if(!p.visible)return;
+      p.userData.life-=dt;
+      if(p.userData.life<=0){p.visible=false;return}
+      const t=p.userData.life/p.userData.maxLife;
+      p.material.opacity=t*0.4;
+      p.scale.multiplyScalar(1+dt*2);
+      p.position.x+=p.userData.vx*dt;
+      p.position.y+=p.userData.vy*dt;
+      p.position.z+=p.userData.vz*dt;
+    });
+
+    // Trail
+    if(alt<150000&&vel>10&&Math.random()<0.7){
+      trailVerts.push(new THREE.Vector3(rocket.position.x+(Math.random()-0.5)*0.5,alt-20,rocket.position.z+(Math.random()-0.5)*0.5));
+      if(trailVerts.length>500)trailVerts.shift();
+      trailGeo.setFromPoints(trailVerts);
+    }
+
+    // Atmosphere fading
+    const atmoFrac=Math.max(0,Math.min(1,1-alt/100000));
+    scene.fog=new THREE.FogExp2(new THREE.Color().lerpColors(new THREE.Color('#000011'),new THREE.Color('#1a1a3a'),atmoFrac),0.000003*(1-atmoFrac+0.1));
+    scene.background=new THREE.Color().lerpColors(new THREE.Color('#000011'),new THREE.Color('#1a1a3a'),atmoFrac);
+
+    // HUD
+    hudAlt.textContent=(alt/1000).toFixed(1);
+    hudVel.textContent=vel.toFixed(1);
+    hudAcc.textContent=acc.toFixed(2);
+    hudMach.textContent=(vel/SPEED_OF_SOUND).toFixed(2);
+    const fuelPct=((fuelS1+fuelS2)/(411000+92670)*100).toFixed(1);
+    hudFuel.textContent=fuelPct;
+    if(fuelPct<10)hudFuel.className='crit';
+    else if(fuelPct<25)hudFuel.className='warn';
+    else hudFuel.className='val';
+    hudThrust.textContent=(getThrust(alt)/1000).toFixed(0);
+    hudMass.textContent=(totalMass/1000).toFixed(0);
+
+    // Mach warning
+    const mach=vel/SPEED_OF_SOUND;
+    if(mach>0.8&&mach<1.3)hudMach.className='warn';
+    else if(mach>4)hudMach.className='val';
+    else hudMach.className='val';
+
+    // Max-Q
+    if(mach>0.9&&mach<1.2&&alt<20000&&!stageSepDone)showEvent('MAX-Q',2);
+
+    // Camera
+    camDist=15+alt*0.3;
+    camElev=alt*0.25+10;
+    const cx=Math.sin(performance.now()*0.00005)*camDist;
+    const cz=Math.cos(performance.now()*0.00005)*camDist;
+    camera.position.lerp(new THREE.Vector3(cx,camElev,cz),0.05);
+    camera.lookAt(0,alt+30,0);
+
+    // Stage indicator
+    if(stageSepDone&&!s2Active)stageEl.textContent='COAST';
+    else if(stageSepDone)stageEl.textContent='STAGE 2';
+    else stageEl.textContent=vel<1?'LIFTOFF':'STAGE 1';
+  }
+
+  renderer.render(scene,camera);
+  requestAnimationFrame(update);
+}
+
+// Start
+countdownEl.textContent='T-10';
+showEvent('Falcon 9 Block 5 - Launch Simulation',4);
+document.getElementById('restart').style.display='none';
+setTimeout(()=>{document.getElementById('restart').style.display='block'},25000);
+
+update();
+
+window.addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+</script>
+</body>
+</html>
